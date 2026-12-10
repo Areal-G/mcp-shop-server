@@ -1,0 +1,108 @@
+# Local stack: the shop database, a mock of Stripe's Checkout API, and the MCP server.
+# Everything binds to 127.0.0.1 only. Secrets come from .env (scripts/init-env.sh creates it).
+name: mcp-shop
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: ['/tmp:size=16m,noexec,nosuid,nodev']
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  mem_limit: 512m
+  pids_limit: 200
+  # Above the server's own 15 s shutdown limit, so it finishes requests in flight before Docker kills it.
+  stop_grace_period: 20s
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/init-env.sh first}
+    # terse: an error in the log names the constraint, not the row (rows hold shopper emails).
+    command: ['postgres', '-c', 'log_error_verbosity=terse']
+    volumes: [pgdata:/var/lib/postgresql/data]
+    # Published on loopback for `npm run dev` and psql on this machine.
+    ports: ['127.0.0.1:55433:5432']
+    security_opt: ['no-new-privileges:true']
+    mem_limit: 1g
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U shop -d shop']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Runs once as the database owner: schema changes, the shop_app password, the demo catalogue. Then exits.
+  migrate:
+    build: .
+    image: mcp-shop:local
+    <<: *hardening
+    command: ['sh', '-c', 'node dist/db/migrate.js && exec node dist/db/seed.js --if-empty']
+    environment:
+      DATABASE_URL: postgres://shop:${POSTGRES_PASSWORD}@postgres:5432/shop
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?run scripts/init-env.sh first}
+    restart: 'no'
+    healthcheck: { disable: true }
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # Stands in for api.stripe.com: Checkout Sessions, a pay page, and signed webhooks back to the shop. Same image.
+  # A test double: its /test routes have no sign-in, so it is only ever published on loopback.
+  mock-stripe:
+    image: mcp-shop:local
+    <<: *hardening
+    command: ['node', 'dist/mock-stripe/main.js']
+    environment:
+      HOST: 0.0.0.0
+      PORT: '12111'
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:?run scripts/init-env.sh first}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:?run scripts/init-env.sh first}
+      WEBHOOK_URL: ${MOCK_WEBHOOK_URL:-http://shop-mcp:3100/webhooks/stripe}
+      # The pay page link a shopper opens in their browser.
+      PUBLIC_URL: http://localhost:12111
+    ports: ['127.0.0.1:12111:12111']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:12111/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # The server connects as shop_app, which can read the catalogue, keep carts and place orders, but cannot change
+  # prices, delete orders or alter the schema.
+  shop-mcp:
+    image: mcp-shop:local
+    <<: *hardening
+    environment:
+      HOST: 0.0.0.0
+      PORT: '3100'
+      PUBLIC_URL: http://localhost:3100
+      ALLOWED_HOSTS: localhost,127.0.0.1,shop-mcp
+      # Browser origins allowed to call /mcp (none by default: MCP clients are not web pages).
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      DATABASE_URL: postgres://shop_app:${APP_DB_PASSWORD}@postgres:5432/shop
+      SIGNING_SECRET: ${SIGNING_SECRET:?run scripts/init-env.sh first}
+      STRIPE_API_BASE: http://mock-stripe:12111
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET}
+      HOLD_MINUTES: ${HOLD_MINUTES:-15}
+      # Per client address. scripts/bench.ts needs them raised (see its header).
+      RATE_LIMIT_CALLS_PER_MINUTE: ${RATE_LIMIT_CALLS_PER_MINUTE:-120}
+      RATE_LIMIT_CHECKOUTS_PER_MINUTE: ${RATE_LIMIT_CHECKOUTS_PER_MINUTE:-10}
+      RATE_LIMIT_HTTP_PER_MINUTE: ${RATE_LIMIT_HTTP_PER_MINUTE:-600}
+      MAX_OPEN_CHECKOUTS_PER_CALLER: ${MAX_OPEN_CHECKOUTS_PER_CALLER:-3}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports: ['127.0.0.1:3100:3100']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      mock-stripe: { condition: service_healthy }
+
+volumes:
+  pgdata:
